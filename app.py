@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta
+import json
 import os
 import subprocess
 import warnings
@@ -7,20 +8,206 @@ import xml.etree.ElementTree as ET
 warnings.filterwarnings("ignore", category=UserWarning)
 warnings.filterwarnings("ignore", category=DeprecationWarning)
 
+import ipywidgets as widgets
+from IPython.display import clear_output, display
 import matplotlib
 import matplotlib.pyplot as plt
 import pandas as pd
 import requests
 import yfinance as yf
 
+# 常見股票備援對照表（API 無法連線時使用）
+FALLBACK_NAME_TO_CODE = {
+    "台積電": "2330",
+    "聯發科": "2454",
+    "鴻海": "2317",
+    "國巨": "2327",
+    "廣達": "2382",
+    "台達電": "2308",
+    "聯電": "2303",
+    "中華電": "2412",
+    "富邦金": "2881",
+    "國泰金": "2882",
+    "玉山金": "2884",
+    "中信金": "2891",
+    "長榮": "2603",
+    "陽明": "2609",
+    "萬海": "2615",
+    "元大台灣50": "0050",
+    "元大高股息": "0056",
+}
+
+_STOCK_MAP_CACHE: dict[str, tuple[str, str]] | None = None
+
 
 def setup_chinese_font():
-    """設定圖表字型；部署環境若沒有中文字型，仍可正常繪圖。"""
+  """跨平台設定繁體中文圖表字型"""
+  if os.name != "nt":
+    try:
+      subprocess.run(["apt-get", "-qq", "update"], check=False)
+      subprocess.run(
+          ["apt-get", "-qq", "install", "-y", "fonts-wqy-zenhei"], check=False
+      )
+      cache_dir = matplotlib.get_cachedir()
+      if os.path.exists(cache_dir):
+        for f in os.listdir(cache_dir):
+          if "fontlist" in f:
+            os.remove(os.path.join(cache_dir, f))
+      matplotlib.rcParams["font.sans-serif"] = [
+          "WenQuanYi Zen Hei",
+          "Arial Unicode MS",
+          "DejaVu Sans",
+      ]
+    except Exception:
+      matplotlib.rcParams["font.sans-serif"] = ["DejaVu Sans"]
+  else:
     matplotlib.rcParams["font.sans-serif"] = [
-        "Microsoft JhengHei", "Noto Sans CJK TC",
-        "Arial Unicode MS", "DejaVu Sans"
+        "Microsoft JhengHei",
+        "Arial Unicode MS",
+        "SimHei",
+        "DejaVu Sans",
     ]
-    matplotlib.rcParams["axes.unicode_minus"] = False
+  matplotlib.rcParams["axes.unicode_minus"] = False
+
+
+def get_tw_stock_directory(
+    cache_file: str = "tw_stock_map_cache.json",
+) -> dict[str, tuple[str, str]]:
+  """
+    取得台股上市/上櫃「代號 <-> 名稱」對照表。
+    回傳格式：{ "2330": ("2330", "台積電"), ... }（同時支援以名稱反查）
+    """
+  global _STOCK_MAP_CACHE
+  if _STOCK_MAP_CACHE is not None:
+    return _STOCK_MAP_CACHE
+
+  today_str = datetime.today().strftime("%Y-%m-%d")
+
+  # 1. 優先讀取當日本地快取
+  if os.path.exists(cache_file):
+    try:
+      with open(cache_file, "r", encoding="utf-8") as f:
+        cached = json.load(f)
+      if cached.get("date") == today_str and cached.get("mapping"):
+        _STOCK_MAP_CACHE = {
+            k: tuple(v) for k, v in cached["mapping"].items()
+        }
+        return _STOCK_MAP_CACHE
+    except Exception:
+      pass
+
+  mapping: dict[str, tuple[str, str]] = {}
+  headers = {
+      "User-Agent": (
+          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+      )
+  }
+
+  # 2. 抓取證交所上市股票清單 (TWSE OpenAPI)
+  try:
+    twse_url = "https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL"
+    resp = requests.get(twse_url, headers=headers, timeout=6)
+    resp.raise_for_status()
+    for row in resp.json():
+      code = str(row.get("Code", "")).strip()
+      name = str(row.get("Name", "")).strip()
+      if code and name:
+        mapping[code] = (code, name)
+  except Exception:
+    pass
+
+  # 3. 抓取櫃買中心上櫃股票清單 (TPEx OpenAPI)
+  try:
+    tpex_url = (
+        "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_quotes"
+    )
+    resp = requests.get(tpex_url, headers=headers, timeout=6)
+    resp.raise_for_status()
+    for row in resp.json():
+      code = str(
+          row.get("SecuritiesCompanyCode") or row.get("Code") or ""
+      ).strip()
+      name = str(
+          row.get("CompanyName") or row.get("Name") or ""
+      ).strip()
+      if code and name:
+        mapping.setdefault(code, (code, name))
+  except Exception:
+    pass
+
+  # 4. 補上備援字典
+  for name, code in FALLBACK_NAME_TO_CODE.items():
+    mapping.setdefault(code, (code, name))
+
+  # 寫入當日快取
+  if mapping:
+    try:
+      with open(cache_file, "w", encoding="utf-8") as f:
+        json.dump(
+            {
+                "date": today_str,
+                "mapping": {k: list(v) for k, v in mapping.items()},
+            },
+            f,
+            ensure_ascii=False,
+        )
+    except Exception:
+      pass
+
+  _STOCK_MAP_CACHE = mapping
+  return mapping
+
+
+def resolve_stock_query(
+    user_query: str,
+) -> tuple[str | None, str | None, list[tuple[str, str]]]:
+  """
+    將使用者輸入的「股票名稱」或「股票代號」解析為 (stock_code, stock_name, suggestions)。
+    - 若輸入是代號（如 2330 或 2330.TW），直接回傳代號與對應名稱（若有）。
+    - 若輸入是名稱（如 台積電），先找完全相符，找不到再找包含關鍵字的候選清單。
+    """
+  q = user_query.strip()
+  if not q:
+    return None, None, []
+
+  # 去除可能的 .TW / .TWO 後綴方便比對代碼
+  upper_q = q.upper()
+  base_code = (
+      upper_q[:-4]
+      if upper_q.endswith(".TWO")
+      else (upper_q[:-3] if upper_q.endswith(".TW") else upper_q)
+  )
+
+  stock_map = get_tw_stock_directory()
+
+  # 情況 A：使用者輸入代號
+  if base_code in stock_map:
+    code, name = stock_map[base_code]
+    return code, name, []
+
+  # 若輸入看起來像純數字/英數代號但不在清單中，仍交由 yfinance 嘗試
+  if base_code.isalnum() and any(ch.isdigit() for ch in base_code):
+    return upper_q, None, []
+
+  # 情況 B：使用者輸入股票名稱 -> 1. 完全相符
+  for code, name in stock_map.values():
+    if name == q:
+      return code, name, []
+
+  # 情況 C：部分相符（模糊搜尋）
+  matches = [
+      (code, name)
+      for code, name in stock_map.values()
+      if q in name
+  ]
+  if len(matches) == 1:
+    return matches[0][0], matches[0][1], []
+  elif len(matches) > 1:
+    # 若有完全前綴相符者優先排前面
+    matches.sort(key=lambda x: (0 if x[1].startswith(q) else 1, len(x[1])))
+    return None, None, matches[:10]
+
+  return None, None, []
 
 
 def clean_rss_title(raw_title: str) -> str:
@@ -32,10 +219,13 @@ def clean_rss_title(raw_title: str) -> str:
   return raw_title.strip()
 
 
-def fetch_and_summarize_news(stock_code: str, limit: int = 6) -> dict:
+def fetch_and_summarize_news(
+    stock_code: str, stock_name: str | None = None, limit: int = 6
+) -> dict:
   """透過 Google News RSS 抓取新聞，並做基礎多空關鍵字統計"""
+  query_term = f"{stock_name} {stock_code}" if stock_name else stock_code
   rss_url = (
-      f"https://news.google.com/rss/search?q={stock_code}+股票"
+      f"https://news.google.com/rss/search?q={query_term}+股票"
       "&hl=zh-TW&gl=TW&ceid=TW:zh-Hant"
   )
   headers = {
@@ -247,11 +437,15 @@ def compute_technical_analysis(
 
 
 def plot_stock_chart(
-    symbol: str, analysis: dict, vol_multiplier: float = 2.0
+    symbol: str,
+    analysis: dict,
+    vol_multiplier: float = 2.0,
+    stock_name: str | None = None,
 ) -> None:
   """繪製乾淨的中文技術圖表，僅以紅色三角形標記近一個月大買量訊號"""
   df = analysis["df"]
   recent_large_buy = analysis["recent_large_buy"]
+  display_label = f"{stock_name} ({symbol})" if stock_name else symbol
 
   fig, (ax1, ax2) = plt.subplots(
       2, 1, figsize=(14, 8), sharex=True, gridspec_kw={"height_ratios": [3, 1]}
@@ -284,7 +478,9 @@ def plot_stock_chart(
     )
 
   ax1.set_title(
-      f"[{symbol}] 股價技術走勢與近一月大買量標記", fontsize=14, pad=10
+      f"[{display_label}] 股價技術走勢與近一月大買量標記",
+      fontsize=14,
+      pad=10,
   )
   ax1.set_ylabel("股價 (TWD)", fontsize=11)
   ax1.legend(loc="upper left", fontsize=10)
@@ -309,15 +505,20 @@ def plot_stock_chart(
   ax2.grid(True, linestyle="--", alpha=0.4)
 
   plt.tight_layout()
-  return fig
+  plt.show()
 
 
 def print_report(
-    symbol: str, analysis: dict, news: dict, vol_multiplier: float
+    symbol: str,
+    analysis: dict,
+    news: dict,
+    vol_multiplier: float,
+    stock_name: str | None = None,
 ) -> None:
   """輸出文字分析報告、動態進場/停損參考與新聞統整"""
+  display_label = f"{stock_name} ({symbol})" if stock_name else symbol
   print("=" * 65)
-  print(f"【{symbol} 技術分析、量能評估與進場/停損策略】")
+  print(f"【{display_label} 技術分析、量能評估與進場/停損策略】")
   print(f"• 最新交易日：{analysis['latest_date']}")
   print(f"• 最新收盤價：{analysis['latest_close']:.2f} TWD")
   print(
@@ -364,7 +565,7 @@ def print_report(
     print(f"  - {adv}")
   print("=" * 65)
 
-  print(f"\n📰 【{symbol} 財經新聞重點統整與市場風向】")
+  print(f"\n📰 【{display_label} 財經新聞重點統整與市場風向】")
   if news["error"]:
     print(f"  ⚠️ 新聞取得過程發生錯誤：{news['error']}")
   elif news["items"]:
@@ -386,122 +587,89 @@ def print_report(
   print(f"✅ 在「近一個月內」共檢測出 {recent_count} 個大買量訊號。")
 
 
+def launch_notebook_ui(
+    default_query: str = "台積電",
+    default_multiplier: float = 2.0,
+    start_date: str = "2025-01-01",
+):
+  """在 Notebook / Colab 中顯示可輸入股票名稱或代號的互動面板"""
+  setup_chinese_font()
 
-# =========================
-# Streamlit 網頁介面
-# =========================
-import streamlit as st
+  query_input = widgets.Text(
+      value=default_query,
+      description="股票名稱/代號:",
+      placeholder="例如 台積電、聯發科 或 2330",
+      continuous_update=False,
+      style={"description_width": "initial"},
+  )
+  mult_input = widgets.BoundedFloatText(
+      value=default_multiplier,
+      min=0.1,
+      max=20.0,
+      step=0.1,
+      description="爆量倍數:",
+      style={"description_width": "initial"},
+  )
+  run_button = widgets.Button(
+      description="立即查詢", button_style="primary", icon="search"
+  )
+  output_area = widgets.Output()
 
-st.set_page_config(
-    page_title="台股 AI 技術分析系統",
-    page_icon="📈",
-    layout="wide"
-)
+  def on_trigger(_=None):
+    raw_query = query_input.value.strip()
+    multiplier = float(mult_input.value or 2.0)
+    with output_area:
+      clear_output(wait=True)
+      if not raw_query:
+        print("⚠️ 請先輸入股票名稱或股票代號。")
+        return
 
-setup_chinese_font()
+      stock_code, stock_name, suggestions = resolve_stock_query(raw_query)
 
-st.title("📈 台股技術分析系統")
-st.caption("股價走勢・均線分析・成交量訊號・財經新聞")
+      if not stock_code:
+        if suggestions:
+          print(f"🔍 找不到完全相符的「{raw_query}」，請改輸入以下代號或完整名稱：")
+          for c, n in suggestions:
+            print(f"  • {n}（{c}）")
+        else:
+          print(f"❌ 找不到與「{raw_query}」相符的台股名稱或代號。")
+        return
 
-with st.sidebar:
-    st.header("查詢設定")
-    stock_code = st.text_input(
-        "股票代號",
-        value="2330",
-        placeholder="例如：2330、2454、2317"
-    ).strip().upper()
-    vol_multiplier = st.slider(
-        "爆量判斷倍數",
-        min_value=0.5,
-        max_value=10.0,
-        value=2.0,
-        step=0.1
-    )
-    start_date = st.date_input(
-        "資料起始日期",
-        value=datetime(2025, 1, 1)
-    )
-    run_analysis = st.button("🔍 開始分析", type="primary", use_container_width=True)
+      query_end_display = datetime.today().strftime("%Y-%m-%d")
+      label = f"{stock_name} ({stock_code})" if stock_name else stock_code
+      print(
+          f"正在獲取 [{label}] 從 {start_date} 到今天 "
+          f"({query_end_display}) 的歷史資料..."
+      )
+      df, symbol = fetch_tw_stock_df(stock_code, start_date=start_date)
+      if df.empty or not symbol:
+        print(
+            f"❌ 錯誤：找不到 [{label}] 的歷史股價資料，請確認代號是否正確。"
+        )
+        return
 
-st.info("請在左側輸入台股代號與分析條件，再按「開始分析」。")
+      analysis = compute_technical_analysis(
+          df, vol_multiplier=multiplier, recent_days=30
+      )
+      news = fetch_and_summarize_news(
+          stock_code, stock_name=stock_name, limit=6
+      )
+      print_report(
+          symbol, analysis, news, multiplier, stock_name=stock_name
+      )
+      plot_stock_chart(
+          symbol,
+          analysis,
+          vol_multiplier=multiplier,
+          stock_name=stock_name,
+      )
 
-if run_analysis:
-    if not stock_code:
-        st.error("請先輸入股票代號。")
-        st.stop()
+  query_input.on_submit(on_trigger)
+  run_button.on_click(on_trigger)
 
-    with st.spinner(f"正在取得 {stock_code} 的股價與新聞資料，請稍候..."):
-        try:
-            df, symbol = fetch_tw_stock_df(
-                stock_code,
-                start_date=start_date.strftime("%Y-%m-%d")
-            )
+  display(widgets.HBox([query_input, mult_input, run_button]), output_area)
+  on_trigger()
 
-            if df.empty or not symbol:
-                st.error(f"找不到股票代號 {stock_code} 的資料，請確認代號是否正確。")
-                st.stop()
 
-            analysis = compute_technical_analysis(
-                df,
-                vol_multiplier=float(vol_multiplier),
-                recent_days=30
-            )
-            news = fetch_and_summarize_news(stock_code, limit=6)
-
-        except Exception as exc:
-            st.error(f"分析時發生錯誤：{exc}")
-            st.stop()
-
-    st.success(f"已完成 {symbol} 的分析")
-    st.subheader(f"{symbol}｜市場概況")
-
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("最新收盤價", f"{analysis['latest_close']:.2f} 元")
-    c2.metric("短期趨勢", analysis["short_trend"])
-    c3.metric("中期趨勢", analysis["mid_trend"])
-    c4.metric("今日量能 / 月均量", f"{analysis['today_vol_ratio']:.2f} 倍")
-
-    st.divider()
-    st.subheader("📊 股價與成交量走勢")
-    fig = plot_stock_chart(symbol, analysis, vol_multiplier=float(vol_multiplier))
-    st.pyplot(fig, use_container_width=True)
-    plt.close(fig)
-
-    st.subheader("🎯 進場與停損參考")
-    p1, p2, p3 = st.columns(3)
-    p1.metric("均線支撐參考", f"{analysis['support_price']:.2f} 元")
-    p1.caption(f"參考停損：{analysis['stop_support']:.2f} 元")
-    p2.metric("區間回檔參考", f"{analysis['pullback_price']:.2f} 元")
-    p2.caption(f"參考停損：{analysis['stop_pullback']:.2f} 元")
-    p3.metric("突破前高參考", f"{analysis['breakout_price']:.2f} 元")
-    p3.caption(f"參考停損：{analysis['stop_breakout']:.2f} 元")
-
-    st.subheader("🧭 技術面綜合觀察")
-    for item in analysis["advice"]:
-        st.write("• " + item)
-
-    st.subheader("📦 近期大買量訊號")
-    recent = analysis["recent_large_buy"]
-    if recent.empty:
-        st.write("近一個月沒有符合目前爆量條件的訊號。")
-    else:
-        show_cols = [c for c in ["Open", "High", "Low", "Close", "Volume"] if c in recent.columns]
-        st.dataframe(recent[show_cols].sort_index(ascending=False), use_container_width=True)
-
-    st.divider()
-    st.subheader("📰 財經新聞與市場風向")
-    if news["error"]:
-        st.warning(f"新聞取得失敗：{news['error']}")
-    elif news["items"]:
-        st.write(f"**新聞風向：** {news['sentiment']}")
-        st.write(f"偏多關鍵字報導：{news['pos_count']} 則｜偏空關鍵字報導：{news['neg_count']} 則")
-        for i, item in enumerate(news["items"], 1):
-            st.markdown(f"{i}. [{item['title']}]({item['link']})")
-            st.caption(item["date"])
-    else:
-        st.info("目前沒有取得相關新聞。")
-
-    st.caption(
-        "提醒：本工具以歷史資料與簡化關鍵字進行技術觀察，"
-        "不構成投資建議；進出場及停損價格僅供研究參考。"
-    )
+if __name__ == "__main__":
+  launch_notebook_ui()
